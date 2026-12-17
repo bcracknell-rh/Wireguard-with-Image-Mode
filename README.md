@@ -19,20 +19,31 @@ Launch with IMDSv2 required. Give each private target an SSH account, install th
 
 ## 2. Build the image and launch it
 
-The [Containerfile](Containerfile) keeps the supplied AWS bootc base tag and adds the packages for SSH, WireGuard, the host firewall, and first-boot provisioning. Build on a RHEL host with access to the appropriate RHEL BaseOS and AppStream repositories. Use an EC2 instance type that matches the build architecture.
+The [Containerfile](Containerfile) uses the pinned RHEL 10 AWS base image `registry.redhat.io/rhel10/rhel-bootc-aws:1797440440`. Build on a RHEL host with access to RHEL BaseOS and AppStream, then create an AMI from the resulting bastion image. Use an EC2 instance type that matches the build architecture.
+
+Run the registry logins, image build, and push as your regular user. The commands share a persistent auth file in your home directory.
 
 ```bash
-image=quay.io/YOUR_NAMESPACE/rhel10-wireguard-bastion:poc
-sudo podman login registry.redhat.io
-sudo podman login quay.io
-sudo podman build -t "$image" .
-sudo podman push "$image"
+image=quay.io/YOUR_NAMESPACE/rhel10-wg-bootc-bastion:v1
+base_image=registry.redhat.io/rhel10/rhel-bootc-aws:1797440440
+authfile="$HOME/.config/containers/auth.json"
+podman login --authfile "$authfile" registry.redhat.io
+podman login --authfile "$authfile" quay.io
+podman build --authfile "$authfile" -t "$image" .
+podman push --authfile "$authfile" "$image"
 ```
+
+If DNF reports no enabled repositories during the build, use a registered RHEL 10 build host with access to BaseOS and AppStream and Red Hat's Podman package, or use your organization's authorized RHEL RPM mirror. Registry authentication grants access to the OCI image. The package installation also needs access to RPM repositories inside the build. [How Podman passes RHEL subscriptions into containers](https://access.redhat.com/kb/7001758)
+
+If the AWS base pull returns an authorization error after login, test it directly as the same user with `podman pull --authfile "$authfile" "$base_image"`. [Podman registry authentication options](https://docs.podman.io/en/stable/markdown/podman-build.1.html), [Red Hat registry authentication troubleshooting](https://access.redhat.com/kb/3560571)
 
 Use a private OCI repository. To create a reusable AMI, prepare a private S3 bucket in the deployment Region, the AWS `vmimport` service role, and an AWS CLI profile available to the builder. Check the built image's RHEL minor release against the AWS VM Import/Export support table before importing. [Red Hat bootc image builder](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/html/using_image_mode_for_rhel_to_build_deploy_and_manage_operating_systems/creating-bootc-compatible-base-disk-images-by-using-bootc-image-builder), [AWS VM Import/Export requirements](https://docs.aws.amazon.com/vm-import/latest/userguide/prerequisites.html)
 
+The AMI builder needs root access. Pull the pushed image into rootful Podman storage before running the builder.
+
 ```bash
-sudo podman run --rm --privileged \
+sudo podman pull --authfile "$authfile" "$image"
+sudo podman run --authfile "$authfile" --rm --privileged \
   --security-opt label=type:unconfined_t \
   -v /var/lib/containers/storage:/var/lib/containers/storage \
   -v "$HOME/.aws:/root/.aws:ro" \

@@ -1,6 +1,6 @@
 FROM registry.redhat.io/rhel10/rhel-bootc-aws:1797440440
 
-RUN dnf -y install cloud-init firewalld openssh-server sudo wireguard-tools \
+RUN dnf -y install cloud-init firewalld openssh-server wireguard-tools \
     && dnf clean all \
     && systemctl enable firewalld.service sshd.service
 

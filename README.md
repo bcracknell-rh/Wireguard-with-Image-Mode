@@ -43,24 +43,41 @@ Keep the Quay repository private. The builder uploads a temporary disk file to a
 
 Set up two AWS identities before running the builder:
 
-- **Build caller.** Use an AWS CLI v2 profile for an IAM user or assumed role in the target account. Grant `iam:PassRole` on that account's `vmimport` role. The builder needs `ec2:DescribeRegions`, `ec2:ImportSnapshot`, `ec2:DescribeImportSnapshotTasks`, `ec2:RegisterImage`, and `ec2:CreateTags`. The verification commands below also use `ec2:DescribeImages` and `ec2:DescribeImageAttribute`. [AWS caller permissions](https://docs.aws.amazon.com/vm-import/latest/userguide/required-permissions.html), [Uploader registration calls](https://github.com/osbuild/image-builder/blob/v0.251.0/pkg/cloud/awscloud/awscloud.go)
+- **Build caller.** Use credentials for an IAM user or assumed role in the target account. Grant `iam:PassRole` on that account's `vmimport` role. The builder needs `ec2:DescribeRegions`, `ec2:ImportSnapshot`, `ec2:DescribeImportSnapshotTasks`, `ec2:RegisterImage`, and `ec2:CreateTags`. The verification commands below also use `ec2:DescribeImages` and `ec2:DescribeImageAttribute`. [AWS caller permissions](https://docs.aws.amazon.com/vm-import/latest/userguide/required-permissions.html), [Uploader registration calls](https://github.com/osbuild/image-builder/blob/v0.251.0/pkg/cloud/awscloud/awscloud.go)
 - **Staging access for the build caller.** Grant `s3:ListAllMyBuckets` on `*`, `s3:GetBucketAcl` and `s3:GetBucketLocation` on the staging bucket ARN, and `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, and `s3:AbortMultipartUpload` on its object ARN pattern. The uploader lists and checks the bucket before uploading and uses delete permission for cleanup. [Uploader preflight and cleanup](https://github.com/osbuild/image-builder/blob/v0.251.0/pkg/cloud/awscloud/uploader.go), [S3 API permissions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html)
 - **VM Import/Export service role.** Create `vmimport` using the AWS service-role instructions. Its trust policy allows `vmie.amazonaws.com` to assume it with external ID `vmimport`. Give it read and list access to the staging bucket and the EC2 permissions in the AWS role policy. If the bucket or snapshots use a customer-managed KMS key, configure the applicable KMS permissions and key policy for the caller and role. [AWS service role setup](https://docs.aws.amazon.com/vm-import/latest/userguide/required-permissions.html#vmimport-role), [AWS KMS import troubleshooting](https://docs.aws.amazon.com/vm-import/latest/userguide/vmimport-troubleshooting.html)
 
-Set the profile, Region, bucket, and a unique AMI name. If the profile uses IAM Identity Center, sign in first with `aws sso login --profile "$aws_profile"` after setting the variable. Verify the caller is in the target account and the bucket location matches `aws_region`. The bucket location can appear as `None` for `us-east-1` or `EU` for `eu-west-1`. [AWS CLI profiles](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-files.html), [S3 bucket location values](https://docs.aws.amazon.com/cli/latest/reference/s3api/get-bucket-location.html)
+To supply credentials from YAML, fill in these quoted values locally in `credentials.yml` and set its permissions with `chmod 600 credentials.yml`. Include the session token for temporary credentials. The YAML workflow uses Python 3 with PyYAML (`python3-pyyaml` on RHEL). Git and Podman's build context both exclude the credential file. [AWS credential environment variables](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-envvars.html), [Podman build context](https://docs.podman.io/en/stable/markdown/podman-build.1.html)
+
+```yaml
+aws_access_key_id: ""
+aws_secret_access_key: ""
+aws_session_token: ""
+```
+
+Set the Region, bucket, and a unique AMI name. The example loads `credentials.yml`. To use an AWS CLI v2 profile instead, set `aws_credentials_file=` and set `aws_profile` to your profile name. If it uses IAM Identity Center, sign in with `aws sso login --profile "$aws_profile"` before running the identity check. Verify the caller is in the target account and the bucket location matches `aws_region`. The bucket location can appear as `None` for `us-east-1` or `EU` for `eu-west-1`. [AWS CLI profiles](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-files.html), [S3 bucket location values](https://docs.aws.amazon.com/cli/latest/reference/s3api/get-bucket-location.html)
 
 ```bash
+aws_credentials_file=credentials.yml
 aws_profile=YOUR_AWS_PROFILE
 aws_region=YOUR_AWS_REGION
 aws_bucket=YOUR_PRIVATE_IMPORT_BUCKET
 ami_name=rhel10-wireguard-bastion-v1
 
-aws sts get-caller-identity --profile "$aws_profile" --region "$aws_region"
-aws s3api get-bucket-location --profile "$aws_profile" --region "$aws_region" \
+aws_cli() {
+  if [ -n "$aws_credentials_file" ]; then
+    python3 scripts/aws-with-credentials.py "$aws_credentials_file" "$@"
+  else
+    aws --profile "$aws_profile" "$@"
+  fi
+}
+
+aws_cli sts get-caller-identity --region "$aws_region"
+aws_cli s3api get-bucket-location --region "$aws_region" \
   --bucket "$aws_bucket" --query LocationConstraint --output text
 ```
 
-Pull the Quay image into rootful Podman storage for the privileged AMI builder. The example exports the selected profile into a temporary credential file and passes it to the builder, including the session token when the profile uses temporary credentials. Use a session that will stay valid through the build and import. [AWS CLI credential export](https://docs.aws.amazon.com/cli/latest/reference/configure/export-credentials.html), [Builder credential options](https://github.com/osbuild/bootc-image-builder#aws-credentials-via-environment)
+Pull the Quay image into rootful Podman storage for the privileged AMI builder. Use the same shell as the identity check so the builder can export the selected credentials into a temporary environment file. The example removes that file when the builder exits. Use a session that will stay valid through the build and import. [AWS CLI credential export](https://docs.aws.amazon.com/cli/latest/reference/configure/export-credentials.html), [Builder credential options](https://github.com/osbuild/bootc-image-builder#aws-credentials-via-environment)
 
 ```bash
 (
@@ -69,8 +86,7 @@ Pull the Quay image into rootful Podman storage for the privileged AMI builder. 
 
   aws_env_file=$(mktemp)
   trap 'rm -f -- "$aws_env_file"' EXIT
-  aws configure export-credentials --profile "$aws_profile" --format env-no-export \
-    > "$aws_env_file"
+  aws_cli configure export-credentials --format env-no-export > "$aws_env_file"
 
   sudo podman run --authfile "$authfile" --rm --privileged \
     --security-opt label=type:unconfined_t \
@@ -89,12 +105,12 @@ Use the AMI ID reported by the builder. Verify the image is `available`, `Public
 
 ```bash
 ami_id=ami-REPLACE_WITH_REGISTERED_ID
-aws ec2 wait image-available --profile "$aws_profile" --region "$aws_region" \
+aws_cli ec2 wait image-available --region "$aws_region" \
   --image-ids "$ami_id"
-aws ec2 describe-images --profile "$aws_profile" --region "$aws_region" \
+aws_cli ec2 describe-images --region "$aws_region" \
   --image-ids "$ami_id" --owners self \
   --query 'Images[].{ID:ImageId,State:State,Public:Public}'
-aws ec2 describe-image-attribute --profile "$aws_profile" --region "$aws_region" \
+aws_cli ec2 describe-image-attribute --region "$aws_region" \
   --image-id "$ami_id" --attribute launchPermission
 ```
 
